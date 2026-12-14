@@ -7,20 +7,19 @@ Emacs with syntax-aware detection and premade language recipes.
 
 * Highlights
 
-- *Syntax-aware:* uses Emacs's =syntax-ppss=, ignoring brackets and
-  separators inside strings and comments when point is in code. When
-  invoked inside a comment, keeps the edit inside the comment and
-  preserves comment leaders.
+- *Syntax-aware:* uses Emacs's =syntax-ppss= to ignore brackets and
+  separators inside strings and comments when point is in code.
+  Splitting a line comment repeats its leader on the new lines.
 - *Premade language recipes, zero mode hooks:* built-in recipes for
   *Lisp*, *JavaScript / TypeScript*, *JSON*, *Python*, *Lua*, *Nix*, and
   *C / C++ / Rust / Go / CSS* apply lazily via =split-join-mode-alist=.
 - *Easy overrides:* override any language selectively using =:inherit=
   in =split-join-mode-alist=, or per buffer via =setq-local= /
   =.dir-locals.el=.
-- *Optional tree-sitter safety:* trailing-comma hooks inspect tree-sitter
-  parent node types when active—adding trailing commas in JS objects and
-  calls while skipping =(a + b)=, and keeping single-element Python
-  tuples =(a,)= valid when joining.
+- *Language-aware commas:* preserve Python tuple and subscript commas
+  and JavaScript array holes. With tree-sitter, the JS and TS recipes
+  can add trailing commas to calls and objects while avoiding rest
+  parameters and bindings.
 - *First-class Lisp layouts:* keeps heads and initial arguments together
   (=defun=, =defvar=), aligns =setq= / keyword =:key val= pairs, and
   leaves closing parens attached.
@@ -99,6 +98,11 @@ All editing commands operate on the smallest enclosing bracket pair around
 point, or on an active region / Evil visual selection (including the
 delimiters, like =va)=).
 
+Running =split-join-split= again fills in missing line breaks. Joining
+stops with a user error if it would replace a newline inside a string or
+cross a comment boundary. Splitting inside a string or an unsupported
+comment also stops the edit.
+
 * Premade language recipes
 
 Built-in recipes are registered in =split-join-mode-alist= and resolved
@@ -128,7 +132,7 @@ selectively using =:inherit=:
 
 ;; Add a custom recipe for another mode:
 (add-to-list 'split-join-mode-alist
-             '(yaml-ts-mode
+             `(yaml-ts-mode
                :brackets ((?\[ . ?\]) (?\{ . ?\}))
                :indent-offset 2
                :join-post ,(list (split-join-gen-pad-brackets
@@ -163,8 +167,11 @@ to disable built-in recipes globally.
 Ready-made post-hook generators:
 
 - =(split-join-gen-pad-brackets &key pad brackets)= — pad brackets on join (={a}= → ={ a }=).
-- =(split-join-gen-add-trailing-separator &key sep brackets parent-types fallback-brackets)= — add a trailing separator on split.
-- =(split-join-gen-del-trailing-separator &key sep brackets skip-parent-types)= — delete a trailing separator on join.
+- =(split-join-gen-add-trailing-separator &key sep brackets when parent-types fallback-brackets)= — add a trailing separator on split.
+- =(split-join-gen-del-trailing-separator &key sep brackets when skip-parent-types)= — delete a trailing separator on join.
+
+Both separator generators accept =:when= with a predicate taking the opening
+and closing buffer positions. Return nil to leave the separator unchanged.
 
 * Development
 
@@ -180,5 +187,8 @@ emacs -Q --batch -L . \
   -l test/split-join-test.el \
   -f ert-run-tests-batch-and-exit
 #+end_src
+
+The JavaScript, TypeScript, and Python parser tests run when the
+corresponding tree-sitter grammars are available to =emacs -Q=.
 
 See the [[file:CHANGELOG.org][changelog]] for release notes. Licensed under [[file:LICENSE][GPL-3.0-or-later]].

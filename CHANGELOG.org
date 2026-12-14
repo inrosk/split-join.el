@@ -13,4 +13,9 @@
 - Add composable hook generators (=split-join-gen-pad-brackets=,
   =split-join-gen-add-trailing-separator=,
   =split-join-gen-del-trailing-separator=) with optional tree-sitter
-  parent-type awareness.
+  parent-type awareness and =:when= predicates for separator changes.
+- Preserve Python tuple and subscript commas, comprehensions, JS array
+  holes, and JS/TS rest parameters and bindings.
+- Preserve block comment delimiters and continue inline line comments.
+  Refuse joins that would change multiline strings or cross comment boundaries.
+- Skip existing line breaks when splitting partially formatted lists.

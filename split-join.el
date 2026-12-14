@@ -18,9 +18,9 @@
 ;;   `split-join-join'   - put all arguments onto a single line
 ;;
 ;; Detection uses Emacs's `syntax-ppss': brackets and separators inside
-;; strings and comments are ignored when point is in code, while invoking
-;; inside a string or comment stays within that context and preserves
-;; comment leaders when splitting.
+;; strings and comments are ignored when point is in code.  Splitting
+;; line comments preserves their leaders.  Joins that would change a
+;; multiline string or cross a comment boundary signal a user error.
 ;;
 ;; Built-in language recipes (`split-join-mode-alist') configure Lisp,
 ;; JavaScript/TypeScript, JSON, Python, Lua, Nix, and C-like modes lazily
@@ -51,6 +51,7 @@
 (declare-function treesit-node-at "treesit")
 (declare-function treesit-node-parent "treesit")
 (declare-function treesit-node-type "treesit")
+(declare-function treesit-search-subtree "treesit")
 
 ;;;; Customization
 
@@ -353,14 +354,14 @@ before CLOSE is omitted."
   "Return the character positions after which REGION should be split."
   (let ((open (car region))
         (close (cdr region)))
-    (unless (or (<= close (1+ open))
-                (string-blank-p
-                 (buffer-substring-no-properties (1+ open) close)))
-      (if (string-empty-p (split-join--separator-for (char-after open)))
-          (cl-remove-duplicates (list open (1- close)))
+    (save-excursion
+      (goto-char close)
+      (skip-chars-backward " \t\r\n" (1+ open))
+      (when (> (point) (1+ open))
         (append (list open)
-                (split-join--find-separators open close)
-                (list (1- close)))))))
+                (unless (string-empty-p (split-join--separator-for (char-after open)))
+                  (split-join--find-separators open close))
+                (list (1- (point))))))))
 
 (defun split-join--line-last-char-pos ()
   "Return position of the last non-blank character on the current line.
@@ -374,19 +375,16 @@ For blank lines return the line beginning position."
 (defun split-join--join-positions (region)
   "Return the last character position of every line in REGION except the last."
   (let ((close (cdr region))
-        (code-p (null (split-join--ctx-at (car region))))
+        (comment-p (eq (split-join--ctx-at (car region)) 'comment))
         res)
     (save-excursion
       (goto-char (car region))
       (while (< (line-end-position) close)
-        (let* ((eol (line-end-position))
-               (ch (char-after eol)))
-          ;; Joining across a line comment would swallow subsequent code.
-          (when (and code-p ch
-                     (nth 4 (split-join--ppss eol))
-                     (eq (char-syntax ch) ?>))
-            (user-error
-             "Cannot join: line comment inside brackets would swallow code")))
+        (let ((state (split-join--ppss (line-end-position))))
+          (when (nth 3 state)
+            (user-error "Cannot join across a newline in a string"))
+          (unless (eq comment-p (and (nth 4 state) t))
+            (user-error "Cannot join across a comment boundary")))
         (push (split-join--line-last-char-pos) res)
         (forward-line 1)))
     (nreverse res)))
@@ -431,11 +429,6 @@ For blank lines return the line beginning position."
           "\\(?:" (regexp-quote (substring leader -1)) "\\)*"
           "[ \t]*"))
 
-(defun split-join--commented-p (line)
-  "Return non-nil if LINE starts with a comment leader."
-  (cl-some (lambda (l) (string-match-p (split-join--leader-regexp l) line))
-           (split-join--comment-leaders)))
-
 (defun split-join-get-indent-part (line &optional ignore-comments)
   "Return the leading indent prefix of LINE.
 Includes a comment leader and trailing spaces when LINE is commented,
@@ -467,63 +460,48 @@ unless IGNORE-COMMENTS is non-nil."
          standard-indent)
      ?\s)))
 
-(defun split-join--lines-commented-p (beg end)
-  "Return non-nil if every line between BEG and END starts with a comment."
-  (cl-every #'split-join--commented-p
-            (split-string (buffer-substring-no-properties beg end) "\n")))
-
-(defun split-join--reindent (first last)
-  "Indent newly created split lines between markers FIRST and LAST."
-  (save-excursion
-    (goto-char first)
-    (forward-line 1)
-    (let* ((beg (point))
-           (end (progn (goto-char last) (line-end-position)))
-           (end2 (progn (forward-line 1) (line-end-position))))
-      (cond
-       ((and split-join-indent-function
-             (<= beg end2)
-             (not (memq indent-line-function
-                        '(indent-relative indent-relative-first-indent-point
-                          indent-to-left-margin)))
-             (not (split-join--lines-commented-p beg end2)))
-        (let ((inhibit-message t))
-          (funcall split-join-indent-function beg end2)))
-       ((<= beg end)
-        (let* ((lines (split-string (buffer-substring-no-properties beg end) "\n"))
-               (all-commented (cl-every #'split-join--commented-p lines))
-               (pad (split-join--indent-pad)))
-          (goto-char beg)
-          (dolist (l lines)
-            (let ((n (length (split-join-get-indent-part l (not all-commented)))))
-              (unless (= n (length l))
-                (forward-char n)
-                (insert pad)))
-            (forward-line 1))))))))
+(defun split-join--native-indent-p (first)
+  "Use the mode's indentation for a split starting at FIRST in code."
+  (and split-join-indent-function
+       (not (split-join--ctx-at first))
+       (not (memq indent-line-function
+                  '(indent-relative indent-relative-first-indent-point
+                    indent-to-left-margin)))))
 
 ;;;; Low-level split and join
 
-(defun split-join--split-at-marker (m)
-  "Insert a line break immediately after the character at marker M."
+(defun split-join--line-comment-prefix (state)
+  "Return the line comment leader at syntax STATE, including its spacing.
+Reject block comments and unrecognized leaders rather than exposing code."
+  (when (nth 4 state)
+    (let ((prefix (split-join-get-indent-part
+                   (buffer-substring-no-properties
+                    (nth 8 state) (line-end-position)))))
+      (when (or (not (string-empty-p (or comment-end "")))
+                (string-blank-p prefix))
+        (user-error "Cannot safely continue this comment"))
+      prefix)))
+
+(defun split-join--split-at-marker (m indent pad)
+  "Break after M unless already split.  Return non-nil on change.
+Use INDENT from the opening line and add PAD after any comment leader."
   (save-excursion
-    (goto-char m)
-    (let* ((indent (split-join-get-indent-part
-                    (buffer-substring-no-properties
-                     (line-beginning-position) (line-end-position)))))
-      (goto-char (min (1+ (marker-position m)) (point-max)))
-      (insert "\n")
-      ;; Strip trailing spaces on the line before the newline.
-      (let ((nl (1- (point))))
-        (goto-char nl)
-        (skip-chars-backward " \t" (line-beginning-position))
-        (delete-region (point) nl))
-      ;; Normalize leading indent on the new line.
-      (forward-line 1)
-      (let ((cur (split-join-get-indent-part
-                  (buffer-substring-no-properties
-                   (point) (line-end-position)))))
-        (delete-region (point) (+ (point) (length cur)))
-        (insert indent)))))
+    (goto-char (min (1+ (marker-position m)) (point-max)))
+    (skip-chars-backward " \t")
+    (unless (or (bolp) (looking-at-p "[ \t]*$"))
+      (let* ((state (split-join--ppss (point)))
+             (leader (split-join--line-comment-prefix state)))
+        (when (nth 3 state)
+          (user-error "Cannot split inside a string"))
+        ;; A closing bracket on its own commented line already has a break.
+        (unless (and leader (<= (point) (+ (nth 8 state) (length leader))))
+          (delete-horizontal-space)
+          ;; Whitespace separators collapse to point.  Keep their markers
+          ;; on the original line so indentation starts on the next one.
+          (let ((break (point)))
+            (insert "\n" indent (or leader "") pad)
+            (when (> m break) (set-marker m break)))
+          t)))))
 
 (defun split-join--join-at-marker (m)
   "Join the line containing marker M with the following line.
@@ -541,7 +519,9 @@ before a closing bracket."
                            next-bol
                            (save-excursion (goto-char next-bol)
                                            (line-end-position))))
-               (below (+ next-bol (length (split-join-get-indent-part next-line))))
+               (leader (split-join--line-comment-prefix (split-join--ppss eol)))
+               (prefix (split-join-get-indent-part next-line (not leader)))
+               (below (+ next-bol (length prefix)))
                (pairs (append split-join-brackets split-join-exclude-pairs))
                (prev (and (> above (point-min)) (char-before above)))
                (next (char-after below))
@@ -549,24 +529,44 @@ before a closing bracket."
                             (and next (rassq next pairs)))
                         ""
                       " ")))
+          (when (and leader
+                     (not (equal (string-trim leader) (string-trim prefix))))
+            (user-error "Cannot join lines with different comment leaders"))
           (delete-region above below)
           (goto-char above)
           (insert pad))))))
 
 (defun split-join--split-at-markers (positions)
   "Split at POSITIONS and return markers tracking those characters."
-  (let ((positions (split-join--normalize positions)))
-    (when positions
-      (let ((cursor (copy-marker (point) t))
-            (marks (mapcar (lambda (p) (copy-marker p t)) positions)))
-        (unwind-protect
-            (progn
-              (dolist (m (reverse marks))
-                (split-join--split-at-marker m))
-              (split-join--reindent (car marks) (car (last marks)))
-              (goto-char cursor))
-          (set-marker cursor nil))
-        marks))))
+  (when positions
+    (let* ((marks (mapcar (lambda (p) (copy-marker p t))
+                          (split-join--normalize positions)))
+           (first (car marks))
+           (last (car (last marks)))
+           (native (split-join--native-indent-p first))
+           (indent (save-excursion
+                     (goto-char first)
+                     (back-to-indentation)
+                     (buffer-substring-no-properties (line-beginning-position)
+                                                     (point))))
+           (pad (if native "" (split-join--indent-pad)))
+           (cursor (copy-marker (point) t))
+           changed)
+      (unwind-protect
+          (progn
+            (dolist (m (reverse marks))
+              (when (split-join--split-at-marker m indent (if (eq m last) "" pad))
+                (setq changed t)))
+            (when (and changed native)
+              (goto-char first)
+              (forward-line 1)
+              (let ((beg (point))
+                    (inhibit-message t))
+                (goto-char last)
+                (funcall split-join-indent-function beg (line-end-position 2))))
+            (when changed marks))
+        (goto-char cursor)
+        (set-marker cursor nil)))))
 
 (defun split-join--join-at-markers (positions)
   "Join at POSITIONS and return markers tracking those characters."
@@ -640,6 +640,7 @@ OPTS is a plist accepting `:pad' (default \" \") and `:brackets'
   "Return a split post-hook that inserts a trailing separator.
 OPTS is a plist accepting:
   `:sep'               separator string (default \",\")
+  `:when'              optional predicate called with OPEN and CLOSE positions
   `:brackets'          bracket pairs to act on (default `split-join-brackets')
   `:parent-types'      tree-sitter parent node type names; when tree-sitter
                        is active, only add the separator for matching parents
@@ -647,6 +648,7 @@ OPTS is a plist accepting:
                        but tree-sitter is inactive (default: none)."
   (let ((sep (or (plist-get opts :sep) ","))
         (opt-brackets (plist-get opts :brackets))
+        (predicate (plist-get opts :when))
         (types (plist-get opts :parent-types))
         (fallback (plist-get opts :fallback-brackets)))
     (lambda (positions)
@@ -660,14 +662,16 @@ OPTS is a plist accepting:
                               (t fallback))))
           (when (and allowed
                      (split-join--positions-inside-brackets-p first last allowed)
+                     (not (split-join--ctx-at first))
+                     (or (not predicate) (funcall predicate first last))
                      (or (not ts)
                          (member (split-join--ts-parent-type first) types)))
             (save-excursion
               (goto-char last)
-              (forward-line -1)
-              (end-of-line)
-              (unless (looking-back (regexp-quote sep)
-                                    (line-beginning-position))
+              ;; A trailing comment is not another element.
+              (forward-comment (- (point-max)))
+              (unless (or (<= (point) (1+ first))
+                          (looking-back (regexp-quote sep) first))
                 (insert sep))))))
       positions)))
 
@@ -675,11 +679,13 @@ OPTS is a plist accepting:
   "Return a join post-hook that removes a trailing separator.
 OPTS is a plist accepting:
   `:sep'               separator string (default \",\")
+  `:when'              optional predicate called with OPEN and CLOSE positions
   `:brackets'          bracket pairs to act on (default `split-join-brackets')
   `:skip-parent-types' tree-sitter parent node type names to leave untouched
                        (for example \"tuple\" in Python so `(a,)' stays valid)."
   (let ((sep (or (plist-get opts :sep) ","))
         (opt-brackets (plist-get opts :brackets))
+        (predicate (plist-get opts :when))
         (skip-types (plist-get opts :skip-parent-types)))
     (lambda (positions)
       (when positions
@@ -687,6 +693,8 @@ OPTS is a plist accepting:
               (first (split-join--pos (car positions)))
               (last (split-join--pos (car (last positions)))))
           (when (and (split-join--positions-inside-brackets-p first last brackets)
+                     (not (split-join--ctx-at first))
+                     (or (not predicate) (funcall predicate first last))
                      (not (and skip-types
                                (member (split-join--ts-parent-type first)
                                        skip-types))))
@@ -757,6 +765,40 @@ the last element's line."
     "object_pattern" "array_pattern" "named_imports" "export_clause")
   "Tree-sitter parent node types in JS/TS that accept trailing commas.")
 
+(defun split-join--js-add-comma-p (open _close)
+  "Avoid a trailing comma after a rest parameter or binding at OPEN."
+  (or (not (member (split-join--ts-parent-type open)
+                   '("formal_parameters" "array_pattern" "object_pattern")))
+      ;; TypeScript nests rest patterns inside a required_parameter node.
+      (not (treesit-search-subtree (treesit-node-parent (treesit-node-at open))
+                                   "rest_pattern" nil nil 2))))
+
+(defun split-join--js-remove-comma-p (open close)
+  "Keep a final array hole in OPEN..CLOSE, even after a comment."
+  (or (not (eq (char-after open) ?\[))
+      (save-excursion
+        (goto-char close)
+        (skip-chars-backward " \t" open)
+        (when (eq (char-before) ?,)
+          (backward-char)
+          (forward-comment (- (point-max)))
+          (not (memq (char-before) '(?\[ ?,)))))))
+
+(defun split-join--python-comma-p (open close)
+  "Return non-nil if changing the comma in OPEN..CLOSE is safe.
+Without a parser, restrict changes to clear list, set or dict literals.
+In particular, a subscript or comprehension can look like a list."
+  (if (split-join--ts-active-p)
+      (member (split-join--ts-parent-type open)
+              '("argument_list" "parameters" "list" "dictionary" "set"
+                "import_from_statement"))
+    (and (memq (char-after open) '(?\[ ?\{))
+         (save-excursion
+           (goto-char open)
+           (skip-chars-backward " \t\n")
+           (and (or (bobp) (memq (char-before) '(?= ?, ?: ?\( ?\[ ?\{)))
+                (not (re-search-forward "\\_<for\\_>" close t)))))))
+
 (defun split-join-recipe-lisp ()
   "Premade recipe for Emacs Lisp and other Lisp dialects."
   (list :brackets '((?\( . ?\)) (?\[ . ?\]))
@@ -769,8 +811,10 @@ the last element's line."
   "Premade recipe for JavaScript, TypeScript, and JSX/TSX."
   (list :indent-function #'indent-region
         :split-post (list (split-join-gen-add-trailing-separator
+                           :when #'split-join--js-add-comma-p
                            :parent-types split-join--js-trailing-comma-types))
-        :join-post (list (split-join-gen-del-trailing-separator)
+        :join-post (list (split-join-gen-del-trailing-separator
+                          :when #'split-join--js-remove-comma-p)
                          (split-join-gen-pad-brackets
                           :brackets '((?\{ . ?\}))))))
 
@@ -784,12 +828,9 @@ the last element's line."
   "Premade recipe for Python (preserves single-element tuple commas)."
   (list :indent-function #'indent-region
         :split-post (list (split-join-gen-add-trailing-separator
-                           :parent-types '("argument_list" "parameters"
-                                           "list" "dictionary" "set" "tuple"
-                                           "import_from_statement")
-                           :fallback-brackets '((?\[ . ?\]) (?\{ . ?\}))))
+                           :when #'split-join--python-comma-p))
         :join-post (list (split-join-gen-del-trailing-separator
-                          :skip-parent-types '("tuple")))))
+                          :when #'split-join--python-comma-p))))
 
 (defun split-join-recipe-lua ()
   "Premade recipe for Lua (trailing commas and padding on tables only)."

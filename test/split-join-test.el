@@ -347,6 +347,140 @@ and the marker is removed."
         (should-error (split-join--resolve-recipe 'split-join-test--cycle))
         (ignore cyclic)))))
 
+;;; Editing safety
+
+(ert-deftest split-join-already-split ()
+  (split-join-test--with-buffer fundamental-mode "f(|a,\n  b, c)" "|"
+    (let ((split-join-indent-offset 2))
+      (split-join-split)
+      (should (equal (buffer-string) "f(\n  a,\n  b,\n  c\n)"))))
+  (split-join-test--with-buffer python-mode "f(|a,\n    b)" "|"
+    (split-join-split)
+    (should (equal (buffer-string) "f(\n    a,\n    b\n)"))
+    (let ((before (buffer-string)))
+      (split-join-split)
+      (should (equal (buffer-string) before))))
+  (split-join-test--with-buffer emacs-lisp-mode "(list |x y z)" "|"
+    (split-join-split)
+    (let ((before (buffer-string)))
+      (split-join-split)
+      (should (equal (buffer-string) before)))))
+
+(ert-deftest split-join-preserve-python-commas ()
+  ;; Parentheses and subscripts can denote tuples, even without a parser.
+  (dolist (pair '(("t = (\n    a,\n)" . "t = (a,)")
+                  ("arr[\n    i,\n]" . "arr[i,]")))
+    (split-join-test--with-buffer python-mode (car pair) nil
+      (re-search-forward "[[(]")
+      (split-join-join)
+      (should (equal (buffer-string) (cdr pair))))))
+
+(ert-deftest split-join-python-ambiguous-brackets ()
+  (dolist (text '("arr[i]" "arr[1:]" "ys = [x for x in xs]"
+                  "ys = [a for a, b in pairs]" "s = {x for x in xs}"))
+    (split-join-test--with-buffer python-mode text nil
+      (re-search-forward "[[{]")
+      (split-join-split)
+      (should (string-search "\n" (buffer-string)))
+      (should-not (string-match-p ",[ \t\n]*[]}]"
+                                  (buffer-string)))
+      (split-join-join)
+      (should (equal (buffer-string) text)))))
+
+(ert-deftest split-join-protect-multiline-literals ()
+  (dolist (case '((python-mode "f(\n    \"\"\"a\n  b\"\"\",\n    c\n)")
+                  (js-mode "f(\n  `a\n  b`,\n  c\n)")
+                  (emacs-lisp-mode "(list \"ab\n  cd\" x)")))
+    (with-temp-buffer
+      (insert (cadr case))
+      (funcall (car case))
+      (goto-char (point-min))
+      (search-forward "(")
+      (should-error (split-join-toggle) :type 'user-error)
+      (should (equal (buffer-string) (cadr case))))))
+
+(ert-deftest split-join-preserve-block-comments ()
+  (split-join-test--with-buffer c-mode "f(|a, /* note */ b);" "|"
+    (split-join-split)
+    (should (string-search "/* note */ b" (buffer-string)))
+    (split-join-join)
+    (should (equal (buffer-string) "f(a, /* note */ b);")))
+  (split-join-test--with-buffer c-mode "f(\n  |a,\n  /* note */ b\n);" "|"
+    (split-join-join)
+    (should (equal (buffer-string) "f(a, /* note */ b);"))))
+
+(ert-deftest split-join-inline-comments ()
+  (split-join-test--with-buffer python-mode "x = 1  # f(|a, b)" "|"
+    (split-join-split)
+    (let ((before (buffer-string)))
+      (split-join-split)
+      (should (equal (buffer-string) before)))
+    (should (equal (length (split-string (buffer-string) "\n")) 4))
+    (goto-char (point-min))
+    (while (search-forward "\n" nil t)
+      (should (looking-at "[ \t]*#")))
+    (goto-char (point-min))
+    (search-forward "f(")
+    (split-join-join)
+    (should (equal (buffer-string) "x = 1  # f(a, b)")))
+  ;; Do not treat unrelated comments as a single bracket pair.
+  (split-join-test--with-buffer python-mode "# f(|a,\nx = 1\n# b)" "|"
+    (should-error (split-join-join) :type 'user-error)))
+
+(ert-deftest split-join-js-array-holes ()
+  (dolist (pair '(("[\n  1,\n  ,\n]" . "[1, ,]")
+                  ("[\n  ,\n]" . "[,]")
+                  ("[\n  1,\n  2,\n]" . "[1, 2]")))
+    (split-join-test--with-buffer js-mode (car pair) nil
+      (split-join-join)
+      (should (equal (buffer-string) (cdr pair))))))
+
+(ert-deftest split-join-js-parser ()
+  (skip-unless (and (fboundp 'treesit-available-p) (treesit-available-p)
+                    (treesit-language-available-p 'javascript)))
+  (dolist (text '("function f(|x, ...args) {}" "const f = (|...args) => 1;"
+                  "const {|x, ...rest} = obj;" "const [|a, ...tail] = xs;"))
+    (split-join-test--with-buffer js-mode text "|"
+      (treesit-parser-create 'javascript)
+      (split-join-split)
+      (should (string-search "\n" (buffer-string)))
+      (should-not (string-match-p ",[ \t\n]*[]})]" (buffer-string)))))
+  (split-join-test--with-buffer js-mode "f(|a, b)" "|"
+    (treesit-parser-create 'javascript)
+    (split-join-split)
+    (should (string-search "b,\n" (buffer-string))))
+  (split-join-test--with-buffer js-mode "function f(|x = \"...\", y) {}" "|"
+    (treesit-parser-create 'javascript)
+    (split-join-split)
+    (should (string-search "y,\n" (buffer-string))))
+  (split-join-test--with-buffer js-mode "const xs = [|1, /* end */];" "|"
+    (treesit-parser-create 'javascript)
+    (split-join-split)
+    (split-join-join)
+    (should (equal (buffer-string) "const xs = [1, /* end */];"))))
+
+(ert-deftest split-join-typescript-parser ()
+  (skip-unless (and (fboundp 'treesit-available-p) (treesit-available-p)
+                    (treesit-language-available-p 'typescript)))
+  (split-join-test--with-buffer typescript-ts-mode
+      "function f(|a: number, ...args: string[]) {}" "|"
+    (split-join-split)
+    (should (string-search "...args: string[]\n" (buffer-string)))))
+
+(ert-deftest split-join-python-parser ()
+  (skip-unless (and (fboundp 'treesit-available-p) (treesit-available-p)
+                    (treesit-language-available-p 'python)))
+  (split-join-test--with-buffer python-mode "arr[\n    |i,\n]" "|"
+    (treesit-parser-create 'python)
+    (split-join-join)
+    (should (equal (buffer-string) "arr[i,]")))
+  (split-join-test--with-buffer python-mode "x = [|a, b]" "|"
+    (treesit-parser-create 'python)
+    (split-join-toggle)
+    (should (string-search "b,\n" (buffer-string)))
+    (split-join-toggle)
+    (should (equal (buffer-string) "x = [a, b]"))))
+
 ;;; Extra edge cases
 
 (ert-deftest split-join-edge-cases ()
