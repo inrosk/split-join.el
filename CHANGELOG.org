@@ -1,0 +1,16 @@
+#+title: split-join.el changelog
+
+* 0.1.0 (unreleased)
+
+- Add syntax-aware =split-join-toggle=, =split-join-split=,
+  =split-join-join=, and =split-join-get-region=.
+- Handle strings, comments (preserving comment leaders), nested and
+  mixed brackets, empty brackets, atomic undo, and Evil visual/dot-repeat.
+- Add premade language recipes (=split-join-mode-alist=) for Lisp,
+  JavaScript/TypeScript, JSON, Python, Lua, Nix, and C-like languages,
+  with lazy resolution, =:inherit= partial overrides, and buffer-local
+  precedence.
+- Add composable hook generators (=split-join-gen-pad-brackets=,
+  =split-join-gen-add-trailing-separator=,
+  =split-join-gen-del-trailing-separator=) with optional tree-sitter
+  parent-type awareness.

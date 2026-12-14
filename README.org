@@ -1,0 +1,184 @@
+#+title: split-join.el
+
+Split and join bracketed arguments, lists, objects, and expressions in
+Emacs with syntax-aware detection and premade language recipes.
+
+[[file:docs/demo.png]]
+
+* Highlights
+
+- *Syntax-aware:* uses Emacs's =syntax-ppss=, ignoring brackets and
+  separators inside strings and comments when point is in code. When
+  invoked inside a comment, keeps the edit inside the comment and
+  preserves comment leaders.
+- *Premade language recipes, zero mode hooks:* built-in recipes for
+  *Lisp*, *JavaScript / TypeScript*, *JSON*, *Python*, *Lua*, *Nix*, and
+  *C / C++ / Rust / Go / CSS* apply lazily via =split-join-mode-alist=.
+- *Easy overrides:* override any language selectively using =:inherit=
+  in =split-join-mode-alist=, or per buffer via =setq-local= /
+  =.dir-locals.el=.
+- *Optional tree-sitter safety:* trailing-comma hooks inspect tree-sitter
+  parent node types when active—adding trailing commas in JS objects and
+  calls while skipping =(a + b)=, and keeping single-element Python
+  tuples =(a,)= valid when joining.
+- *First-class Lisp layouts:* keeps heads and initial arguments together
+  (=defun=, =defvar=), aligns =setq= / keyword =:key val= pairs, and
+  leaves closing parens attached.
+- *Evil-friendly:* supports Evil visual character/line selections and
+  dot-repeat (=.=), while working cleanly in vanilla Emacs too.
+
+* Installation
+
+Requires Emacs 29.1 or later.
+
+** Vanilla Emacs
+
+Run =M-x package-vc-install= and enter this repository URL:
+
+#+begin_example
+https://github.com/inrosk/split-join.el
+#+end_example
+
+#+begin_src emacs-lisp
+(require 'split-join)
+(keymap-global-set "C-c s" #'split-join-toggle)
+#+end_src
+
+** use-package
+
+Emacs 30 and later support the built-in =:vc= keyword. On Emacs 29, install
+with =package-vc-install= first and omit the =:vc= line.
+
+#+begin_src emacs-lisp
+(use-package split-join
+  :vc (:url "https://github.com/inrosk/split-join.el" :rev :newest)
+  :bind ("C-c s" . split-join-toggle))
+#+end_src
+
+** straight.el
+
+#+begin_src emacs-lisp
+(straight-use-package
+ '(split-join :type git :host github :repo "inrosk/split-join.el"))
+(keymap-global-set "C-c s" #'split-join-toggle)
+#+end_src
+
+** Doom Emacs
+
+In =packages.el=:
+
+#+begin_src emacs-lisp
+(package! split-join
+  :recipe (:host github :repo "inrosk/split-join.el"))
+#+end_src
+
+In =config.el=:
+
+#+begin_src emacs-lisp
+(use-package! split-join
+  :commands (split-join-toggle split-join-split split-join-join split-join-get-region)
+  :init
+  (map! :nv "gS" #'split-join-toggle)
+  (after! evil-surround
+    (map! :map evil-surround-mode-map :v "gS" #'split-join-toggle)))
+#+end_src
+
+Run =doom sync= and restart Emacs. All built-in language recipes work
+automatically without adding per-mode hooks.
+
+* Commands
+
+| Command                | Description                                                   |
+|------------------------+---------------------------------------------------------------|
+| =split-join-toggle=    | Split if brackets are on one line, join otherwise.            |
+| =split-join-split=     | Put each argument on its own line.                            |
+| =split-join-join=      | Collapse arguments onto a single line.                        |
+| =split-join-get-region= | Return =(OPEN . CLOSE)= around point (for wrapper commands). |
+
+All editing commands operate on the smallest enclosing bracket pair around
+point, or on an active region / Evil visual selection (including the
+delimiters, like =va)=).
+
+* Premade language recipes
+
+Built-in recipes are registered in =split-join-mode-alist= and resolved
+lazily when you run a command:
+
+| Recipe                    | Default modes                                  | Behavior                                                               |
+|---------------------------+------------------------------------------------+------------------------------------------------------------------------|
+| =split-join-recipe-lisp=  | Emacs Lisp, Lisp, Clojure, Scheme              | Lisp indentation, =defun=/=setq=/plist layouts, closing paren attached |
+| =split-join-recipe-js=    | JS, TS, TSX/JSX                                | =indent-region=, TS-aware trailing commas, ={ ... }= padding on join   |
+| =split-join-recipe-json=  | JSON                                           | =indent-region=, no trailing commas, ={ ... }= padding on join         |
+| =split-join-recipe-python= | Python                                        | =indent-region=, trailing commas, preserves single-element =(a,)=      |
+| =split-join-recipe-lua=   | Lua                                            | =indent-region=, trailing commas and padding on ={ ... }= tables only  |
+| =split-join-recipe-nix=   | Nix                                            | =;= / =,= in attrsets, whitespace in lists, padded ={ ... }= / =[ ... ]= |
+| =split-join-recipe-cc=    | C, C++, Rust, Go, CSS                          | Mode-native =indent-region=                                            |
+
+** Overriding recipes
+
+Entries in =split-join-mode-alist= are matched in order with
+=derived-mode-p= (first match wins). You can override a premade recipe
+selectively using =:inherit=:
+
+#+begin_src emacs-lisp
+;; Keep the JS recipe, but disable `{ a, b }' bracket padding on join:
+(add-to-list 'split-join-mode-alist
+             '(js-ts-mode :inherit split-join-recipe-js
+                          :join-post nil))
+
+;; Add a custom recipe for another mode:
+(add-to-list 'split-join-mode-alist
+             '(yaml-ts-mode
+               :brackets ((?\[ . ?\]) (?\{ . ?\}))
+               :indent-offset 2
+               :join-post ,(list (split-join-gen-pad-brackets
+                                  :brackets '((?\{ . ?\}))))))
+
+;; Disable recipes for a specific mode (fall back to global defaults):
+(add-to-list 'split-join-mode-alist '(python-mode . nil))
+#+end_src
+
+Buffer-local variables set with =setq-local= or =.dir-locals.el= always
+take precedence over recipes. Set =split-join-use-mode-alist= to =nil=
+to disable built-in recipes globally.
+
+* Customization & hook generators
+
+| Option                           | Default                          | Description                                                 |
+|----------------------------------+----------------------------------+-------------------------------------------------------------|
+| =split-join-brackets=            | =((?\( . ?\)) (?\[ . ?\]) (?\{ . ?\}))= | Bracket pairs recognized as argument containers.       |
+| =split-join-separator=           | =","=                            | Separator regexp, or alist of =(OPEN-CHAR . REGEXP)=.       |
+| =split-join-exclude-pairs=       | =((?\( . ?\)) (?\[ . ?\]) (?\{ . ?\}))= | Nested bracket pairs whose inner separators are ignored. |
+| =split-join-indent-function=     | =nil=                            | Function =(BEG END)= to indent split lines (e.g. =indent-region=). |
+| =split-join-indent-offset=       | =nil=                            | Indent step when =split-join-indent-function= is =nil=.     |
+| =split-join-split-pre-functions= | =nil=                            | Pipeline functions =(POSITIONS -> POSITIONS)= before split. |
+| =split-join-split-post-functions= | =nil=                           | Pipeline functions after split (receive markers + closer).  |
+| =split-join-join-pre-functions=  | =nil=                            | Pipeline functions before join.                             |
+| =split-join-join-post-functions= | =nil=                            | Pipeline functions after join (receive markers + closer).   |
+| =split-join-lisp-keep-alist=     | =(("defun" . 2) ...)=            | Elements kept on line 1 per Lisp head symbol.               |
+| =split-join-mode-alist=          | Built-in recipes                 | Mode-to-recipe mapping.                                     |
+| =split-join-use-mode-alist=      | =t=                              | Whether to apply =split-join-mode-alist= lazily.            |
+| =split-join-max-scan=            | =20000=                          | Max characters to scan for enclosing brackets (=nil= = all). |
+
+Ready-made post-hook generators:
+
+- =(split-join-gen-pad-brackets &key pad brackets)= — pad brackets on join (={a}= → ={ a }=).
+- =(split-join-gen-add-trailing-separator &key sep brackets parent-types fallback-brackets)= — add a trailing separator on split.
+- =(split-join-gen-del-trailing-separator &key sep brackets skip-parent-types)= — delete a trailing separator on join.
+
+* Development
+
+Run byte-compilation and the multi-language ERT test suite from the
+repository root:
+
+#+begin_src sh
+emacs -Q --batch -L . \
+  --eval '(setq byte-compile-error-on-warn t)' \
+  -f batch-byte-compile split-join.el test/split-join-test.el
+
+emacs -Q --batch -L . \
+  -l test/split-join-test.el \
+  -f ert-run-tests-batch-and-exit
+#+end_src
+
+See the [[file:CHANGELOG.org][changelog]] for release notes. Licensed under [[file:LICENSE][GPL-3.0-or-later]].
